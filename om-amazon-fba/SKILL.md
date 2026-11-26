@@ -162,6 +162,12 @@ way, and the run proposed a second full pallet on top of the one that had just l
 **`reserved_customer_order` does not count.** Those units are sold and will leave the warehouse;
 adding them would overstate what is available to cover future demand.
 
+⚠️ **Available stock is read on the latest inventory date — not on the sales cutoff.** The stock
+mirror is usually a day ahead of the sales mirror. Velocity ends on the last settled sales day; stock
+is what stands at Amazon *now*, i.e. `max(date)` of `<t>_fba_inventory_daily`. Taking the stock row
+from the sales cutoff instead reads yesterday's shelf and misses whatever moved since. Measured on
+2026-11-24: the run took stock from the last sales date. The reference query below does it right.
+
 ### Protection interval
 
     protection interval = cadence + lead time
@@ -174,6 +180,10 @@ timeline in the mirror, not estimated. Until enough shipments have been measured
 ### Fill quantity and rounding
 
     need [units] = velocity × target reach − available stock
+
+`need` is a decimal and **stays one until it is rounded up to shipping units.** Never round it to
+whole units first: `round(18.3)` is 18, three cartons of 6; `ceil(18.3 / 6)` is four (measured
+2026-11-10). Any need above zero, however small, rounds up to at least one shipping unit.
 
 Rounding happens in **two layers, in this order**:
 
@@ -199,6 +209,14 @@ on a well-supplied account, not a reason to skip. Measured on 2026-09-15: every 
 position at 25 to 48 days of reach. Measured on 2026-09-29: the same run shipped the one can that fell
 under the interval and dropped seven bottles with 500 units of need, because it applied the interval to
 all of them. **Two different gates: quantum SKUs on the interval, everything else on need > 0.**
+
+⚠️ **Every SKU marked as needing a delivery gets a position — no exceptions, no silent drops.** Once
+the computation says a SKU needs goods (whatever label the run gives it, `NEED` or otherwise), it is
+either in the position list or named in the report with the human decision that keeps it out. There
+is no third outcome. Before entering the plan, **check the list against the computation**: count of
+SKUs with need > 0 (and quantum SKUs under the interval) = count of positions + count of named
+exceptions. Measured on 2026-11-24: Spiced 0,7l was marked NEED in the agent's own table and was
+missing from the plan; on 2026-11-10 Birnenbrand with a need of 7.7 was missing too.
 
 ⚠️ **Only `fba_default` makes a quantum product — nothing else does.** A product carries a quantum
 if and only if its `fba_default` is greater than 1. Packaging never makes one: not a can or a tray,
@@ -256,6 +274,64 @@ data: the product was on the shelf and did not move.
 
 Stock snapshots begin later than sales history, so the usable window is short at first and widens by
 one day per day. The agent states which window it used and how many days it holds.
+
+⚠️ **Divide as decimals, never as integers.** `units_ordered` and a day count are both integers, and
+in Postgres `integer / integer` is integer division: the fraction is **thrown away**, not rounded.
+`79 / 20` is `3`, not `3.95`. Every velocity comes out too low, every need with it, and the error
+grows with the number of SKUs. Measured on 2026-11-24: 3.95 became 3 and 8.98 became 8 units per day,
+and the whole shipment was short. **The velocity formula must cast explicitly:**
+`sold::numeric / nullif(qdays, 0)`. The same applies to reach (`available::numeric / velocity`) and
+to any other ratio of two counts. A velocity that is a whole number for every SKU is the tell.
+
+### Reference query — velocity, available stock and reach
+
+Use this query (or one equivalent in every point it marks). `<t>` is the tenant prefix; the window
+is the one the run states in its entry.
+
+```sql
+with win as (
+  select (current_date - 60) as from_day, (current_date - 1) as to_day
+),
+stock_day as (                       -- per ASIN and snapshot day; FNSKU grain summed, never seller SKU
+  select asin, date, sum(fulfillable_quantity) as fulfillable
+  from agent_reads.<t>_fba_inventory_daily group by asin, date
+),
+qual as (                            -- qualifying days: snapshot exists, fulfillable > 0, settled
+  select s.asin, s.date from stock_day s, win
+  where s.fulfillable > 0 and s.date between win.from_day and win.to_day
+    and s.date <= (select max(date) from agent_reads.<t>_sales_daily)
+),
+vel as (                             -- numerator and denominator over exactly the same days
+  select q.asin, count(*) as qdays,
+         coalesce(sum(d.units), 0) as sold,
+         coalesce(sum(d.units), 0)::numeric / nullif(count(*), 0) as velocity   -- ::numeric is mandatory
+  from qual q
+  left join (select asin, date, sum(units_ordered) as units
+             from agent_reads.<t>_sales_daily group by asin, date) d
+         on d.asin = q.asin and d.date = q.date
+  group by q.asin
+),
+avail as (                           -- the LATEST inventory date, not the sales cutoff
+  select asin,
+         sum(fulfillable_quantity + inbound_working_quantity + inbound_shipped_quantity
+             + inbound_receiving_quantity + reserved_transshipment + reserved_fc_processing) as available
+  from agent_reads.<t>_fba_inventory_daily
+  where date = (select max(date) from agent_reads.<t>_fba_inventory_daily)
+  group by asin
+)
+select p.fba_sku, p.product_name, coalesce(v.qdays, 0) as qdays, v.sold,
+       round(v.velocity, 2) as velocity, a.available,
+       round(a.available / nullif(v.velocity, 0), 1) as reach_days
+from agent_reads.<t>_products_by_asin p
+left join vel v on v.asin = p.asin
+left join avail a on a.asin = p.asin
+where p.status = 'active' and p.fba_sku is not null
+order by p.fba_sku;
+```
+
+The query starts from the product list, so a product with **no** qualifying days appears with
+`qdays = 0` instead of vanishing — that is a product for the lifecycle rules, not one to skip.
+`need` and the two rounding layers are computed from this result, on the unrounded velocity.
 
 Two further properties of the data, both of which produce plausible wrong numbers:
 
@@ -416,6 +492,23 @@ dropped to make the plan pass — a changed delivery is a decision, not a workar
 rest is pooled by volume and weight on 120 × 80 pallets. The customer's warehouse builds the real
 pallets; the human corrects the figure before confirming. Checked against a real shipment
 (2026-09-15): same pallet count, heights within 10 cm.
+
+🛑 **The tool runs to its own end — never with a timeout, never aborted, never twice at once.** A real
+run polls Amazon's asynchronous operations and **takes several minutes**; long stretches without
+output are the normal case, not a hang. Therefore:
+
+- **No `timeout` wrapper of any length** (`timeout 45s`, `timeout 120`, a shell or tool time limit, a
+  background job that is later killed). Start it in the foreground and wait for it to print its status.
+- **Never interrupt it** — no Ctrl-C, no `kill`, no SIGTERM, no closing the session to "unstick" it.
+- **Never start a second instance** while one is running, not as a retry, not "to check", not in
+  parallel. The cadence-date lock does not protect a plan that is still being built.
+
+An aborted run leaves a plan half-built at Amazon (state `STARTED`: placement there, no transport and no
+window options) that cannot be finished in Seller Central and must be cancelled by a human. Measured on
+2026-11-10: the agent took ~45 s of polling for a hang, started a second real run alongside, then sent
+SIGTERM (exit 143). On 2026-11-24 it started the tool with `timeout 45s` again. **Only the printed status
+`READY_FOR_HUMAN` is a finished draft.** A run that ended any other way — killed, timed out, no status
+line — is reported as exactly that, with the plan ID if known, and is never described as ready.
 
 **One plan per cadence date.** A second call for the same date prints the stored report instead of
 creating a duplicate. A half-built plan (`STOPPED`, `ERROR`) is never retried by the agent — it may
