@@ -124,13 +124,15 @@ settling cannot yet be judged — record it as "still settling, re-check next we
 and short** — every worker reads it at the start of every run. A finding that would not change
 a future decision does not belong there.
 
-**Append with `gdrive_append_file` (`position: "start"`)** — it writes your entry *above* the
-existing content server-side, preserving the whole history; pass only your new entry as
-`content`, never the whole file. (Fallback only if `gdrive_append_file` is unavailable: manual
-read-modify-write — `gdrive_read_file` the full file, prepend your entry, `gdrive_write_file`
-the **entire** combined document. **Never** `gdrive_write_file` only your new entry — that
-overwrites the file and erases the history.) Either way, **re-read after writing** and confirm
-your new entry *and* the older entries all survive.
+**Write `learnings.md` with the host-wide Drive helper** (mechanism in `lx-gdrive-structure`). Drive has no native append, so it is always read-modify-write: read the **full** file, put your new entry on top, and pipe the **entire** combined document back — `write.sh` replaces the whole file.
+
+```
+cur="$(~/.gdrive-ro/read.sh <FileID>)" || exit 1   # read failed -> stop, never write
+printf '%s\n\n%s\n' "$entry" "$cur" | ~/.gdrive-ro/write.sh <FileID>
+~/.gdrive-ro/read.sh <FileID> | head -40            # confirm new + old entries
+```
+
+If the read fails, **stop and escalate — never write.** If an established log reads back empty, treat that as a failed read too. Writing only your new entry erases the history, which is exactly how a nightly run once wiped the log. There is no `gdrive_*` MCP tool; do not look for one.
 
 One dated entry per weekly run. **The header carries the ISO-week tag** so the idempotency
 check is a deterministic string match, never date arithmetic. Get the tag from the shell —

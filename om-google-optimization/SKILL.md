@@ -215,14 +215,15 @@ stop → escalate (do not retry, do not invent a workaround).
 The reviewer reads it weekly and judges the 14-day impact, so every entry must carry the
 **baseline** — without pre-change values there is no before/after.
 
-**Add your entry with `gdrive_append_file` (`position: "start"`).** It reads the current
-`decision-log.md` and writes your text **above** the existing content server-side, so the
-reviewer's history is preserved automatically — pass only your new entry as `content`, never
-the whole file. (Fallback only if `gdrive_append_file` is unavailable: a manual
-read-modify-write — `gdrive_read_file` the full file, prepend your entry, then
-`gdrive_write_file` the **entire** combined document. **Never** `gdrive_write_file` only your
-new entry: it overwrites the whole file, which is exactly how a nightly run once wiped the
-log.)
+**Write `decision-log.md` with the host-wide Drive helper** (mechanism in `lx-gdrive-structure`). Drive has no native append, so it is always read-modify-write: read the **full** file, put your new entry on top, and pipe the **entire** combined document back — `write.sh` replaces the whole file.
+
+```
+cur="$(~/.gdrive-ro/read.sh <FileID>)" || exit 1   # read failed -> stop, never write
+printf '%s\n\n%s\n' "$entry" "$cur" | ~/.gdrive-ro/write.sh <FileID>
+~/.gdrive-ro/read.sh <FileID> | head -40            # confirm new + old entries
+```
+
+If the read fails, **stop and escalate — never write.** If an established log reads back empty, treat that as a failed read too. Writing only your new entry erases the history, which is exactly how a nightly run once wiped the log. There is no `gdrive_*` MCP tool; do not look for one.
 
 **Write-safety discipline (do this on every write — the reviewer's trust depends on it):**
 
@@ -300,7 +301,8 @@ The `RUN — no action` marker is part of that contract: the reviewer must treat
    issue to her, and never `blocked`), do not act.
 7. **Verify** each applied change via MCP/GAQL.
 8. **Document** every decision — executed, proposed, and escalated — in `decision-log.md`
-   via `gdrive_append_file` (`position: "start"`), which preserves the prior entries. If the
+   via the read-prepend-write path above (`~/.gdrive-ro/read.sh` → `write.sh`), which
+   preserves the prior entries. If the
    run produced **no** decisions at all, still add the dated `RUN — no action` marker, so the
    run is recorded and today's idempotency marker exists.
 9. **Close-out self-check:** monthly pacing still within ceiling; no campaign left in a hard-

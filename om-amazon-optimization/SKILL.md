@@ -125,7 +125,15 @@ of the property — is the same error as acting on missing data.
 ## Decision-log contract (shared by all property agents)
 `decision-log.md` is **one file per property**, appended to by the Optimizer, positive Targeter, and negative Targeter, and read by the **Reviewer** (`om-amazon-review`). Every entry is tagged with the **agent** and **lever** so the timeline is parseable and the Reviewer can judge impact and spot cross-agent interactions. **Every entry carries the baseline** — without pre-change values there is no before/after for the Reviewer.
 
-Append with `gdrive_append_file` (`position: "start"`); never `gdrive_write_file` only your entry (it wipes the file). Re-read after writing to confirm new + old entries survive.
+**Write `decision-log.md` with the host-wide Drive helper** (mechanism in `lx-gdrive-structure`). Drive has no native append, so it is always read-modify-write: read the **full** file, put your new entry on top, and pipe the **entire** combined document back — `write.sh` replaces the whole file.
+
+```
+cur="$(~/.gdrive-ro/read.sh <FileID>)" || exit 1   # read failed -> stop, never write
+printf '%s\n\n%s\n' "$entry" "$cur" | ~/.gdrive-ro/write.sh <FileID>
+~/.gdrive-ro/read.sh <FileID> | head -40            # confirm new + old entries
+```
+
+If the read fails, **stop and escalate — never write.** If an established log reads back empty, treat that as a failed read too. Writing only your new entry erases the history, which is exactly how a nightly run once wiped the log. There is no `gdrive_*` MCP tool; do not look for one.
 
 ```
 ## [YYYY-MM-DD HH:MM] — <AGENT: Optimizer|PosTgt|NegTgt> — <campaign / keyword / target / ASIN> — <lever>

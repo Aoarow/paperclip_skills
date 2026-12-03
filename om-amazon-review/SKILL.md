@@ -32,7 +32,17 @@ For each decision in the window that has cleared its **settling period** (a deci
 5. **Extract a lesson** only when the evidence supports one. "No clear signal yet" is a valid, honest result.
 
 ## Output — the learnings.md contract
-`learnings.md` is what changes the workers' behaviour. Keep it **actionable and short** — the four agents read it every run. Append with `gdrive_append_file` (`position: "start"`); never overwrite the history (same discipline as the decision-log, see `om-amazon-optimization`). Re-read after writing to confirm new + old entries survive.
+`learnings.md` is what changes the workers' behaviour. Keep it **actionable and short** — the four agents read it every run. Never overwrite the history — same discipline as the decision-log (see `om-amazon-optimization`).
+
+**Write `learnings.md` with the host-wide Drive helper** (mechanism in `lx-gdrive-structure`). Drive has no native append, so it is always read-modify-write: read the **full** file, put your new entry on top, and pipe the **entire** combined document back — `write.sh` replaces the whole file.
+
+```
+cur="$(~/.gdrive-ro/read.sh <FileID>)" || exit 1   # read failed -> stop, never write
+printf '%s\n\n%s\n' "$entry" "$cur" | ~/.gdrive-ro/write.sh <FileID>
+~/.gdrive-ro/read.sh <FileID> | head -40            # confirm new + old entries
+```
+
+If the read fails, **stop and escalate — never write.** If an established log reads back empty, treat that as a failed read too. Writing only your new entry erases the history, which is exactly how a nightly run once wiped the log. There is no `gdrive_*` MCP tool; do not look for one.
 
 ```
 ## [YYYY-MM-DD] — Weekly review (window: <from>–<to>)
